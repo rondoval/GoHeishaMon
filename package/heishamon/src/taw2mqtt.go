@@ -43,18 +43,12 @@ func main() {
 		KeepAlive:      time.Second * time.Duration(config.MqttKeepalive),
 		ListenOnly:     config.ListenOnly,
 		OptionalPCB:    config.OptionalPCB,
+		HAAutoDiscover: config.HAAutoDiscover,
 		CommandTopics:  commandTopics,
 		OptionalTopics: optionalPCBTopics,
 	})
 	if config.LogMqtt {
 		logger.RedirectLogMQTT(&mclient)
-	}
-
-	if config.HAAutoDiscover {
-		mclient.PublishDiscoveryTopics(commandTopics)
-		if config.OptionalPCB {
-			mclient.PublishDiscoveryTopics(optionalPCBTopics)
-		}
 	}
 
 	if config.OptionalPCB {
@@ -78,7 +72,7 @@ func main() {
 	defer serialPort.Close()
 
 	receivedChannel := make(chan bool)
-	acknowledgeChannel := make(chan []byte)
+	acknowledgeChannel := make(chan []byte, 5)
 	commandChannel := codec.Start(codec.Options{
 		MQTT:          mclient,
 		QueryInterval: time.Duration(config.QueryInterval),
@@ -105,7 +99,11 @@ func main() {
 				for _, v := range values {
 					mclient.PublishValue(v)
 				}
-				acknowledgeChannel <- data
+				select {
+				case acknowledgeChannel <- data:
+				default:
+					log.Print("Acknowledge queue full, dropping datagram")
+				}
 			case len(data) == serial.DataMessageLength:
 				values := codec.Decode(commandTopics, data)
 				for _, v := range values {

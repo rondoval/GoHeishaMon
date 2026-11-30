@@ -2,7 +2,6 @@
 package logger
 
 import (
-	"errors"
 	"io"
 	"log"
 
@@ -10,21 +9,33 @@ import (
 	"github.com/rondoval/GoHeishaMon/mqtt"
 )
 
+// mqttLogQueueSize is the number of log lines buffered for MQTT. Excess lines are dropped.
+const mqttLogQueueSize = 100
+
 type mLogger struct {
-	mclient   *mqtt.MQTT
-	mqttTopic string
-	logDebug  bool
-	logHex    bool
+	queue    chan []byte
+	logDebug bool
+	logHex   bool
 }
 
 var logger mLogger
 
-// Writer used to send log messages via MQTT
-func (m mLogger) Write(p []byte) (n int, err error) {
-	if m.mclient == nil {
-		return 0, errors.New("no MQTT client")
+// mqttWriter sends log messages via MQTT.
+// Write never blocks: the log package holds a global mutex while writing, so a blocking
+// write would stall every goroutine that logs.
+type mqttWriter struct {
+	queue chan []byte
+}
+
+func (w mqttWriter) Write(p []byte) (n int, err error) {
+	// the log package reuses p, it must be copied before handing it over
+	msg := make([]byte, len(p))
+	copy(msg, p)
+	select {
+	case w.queue <- msg:
+	default:
+		// queue full (broker slow or unreachable) - drop, it's still in syslog
 	}
-	m.mclient.Publish(m.mqttTopic, p, 0)
 	return len(p), nil
 }
 
@@ -59,9 +70,18 @@ func Configure() {
 
 // RedirectLogMQTT enables MQTT logging. Does not disable syslog logging.
 func RedirectLogMQTT(mclient *mqtt.MQTT) {
-	logger.mclient = mclient
-	logger.mqttTopic = mclient.LogTopic()
+	logger.queue = make(chan []byte, mqttLogQueueSize)
+	topic := mclient.LogTopic()
+	client := *mclient
+
+	go func() {
+		for msg := range logger.queue {
+			if client.IsConnected() {
+				client.Publish(topic, msg, 0)
+			}
+		}
+	}()
 
 	log.Println("Enabling logging to MQTT")
-	log.SetOutput(io.MultiWriter(logger, log.Writer()))
+	log.SetOutput(io.MultiWriter(mqttWriter{queue: logger.queue}, log.Writer()))
 }
